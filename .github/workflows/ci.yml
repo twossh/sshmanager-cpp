@@ -1,0 +1,187 @@
+name: CI Ubuntu 24.04
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake g++ shellcheck git ca-certificates curl tar \
+            openssh-server openvpn openssl stunnel4
+
+      - name: Shellcheck
+        run: |
+          bash -n install.sh extras/install-badvpn.sh extras/install-dnstt.sh extras/install-easyrsa.sh
+          shellcheck install.sh extras/install-badvpn.sh extras/install-dnstt.sh extras/install-easyrsa.sh
+
+      - name: Easy-RSA oficial pinado
+        run: |
+          chmod -x extras/*.sh install.sh
+          sudo bash ./extras/install-easyrsa.sh
+          test -x /usr/local/lib/sshmanager/easy-rsa/easyrsa
+          /usr/local/lib/sshmanager/easy-rsa/easyrsa --version 2>&1 | grep -F '3.2.6'
+          grep -F '9d34430bd2b5fea60c8b3d9a8577cc1d507a138e' /usr/local/lib/sshmanager/easy-rsa/SSHMANAGER_UPSTREAM_PATCH
+          ! grep -Fq 'require_pki require_ca' /usr/local/lib/sshmanager/easy-rsa/easyrsa
+
+      - name: Verificar componentes Ubuntu
+        run: |
+          openvpn --version | head -n 1
+          test -f /usr/lib/systemd/system/openvpn-server@.service
+          test -x /usr/bin/stunnel4
+          /usr/bin/stunnel4 -version 2>&1 | head -n 1
+
+      - name: Build e testes
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+          DESTDIR="$RUNNER_TEMP/sshmanager-stage" cmake --install build
+          test -x "$RUNNER_TEMP/sshmanager-stage/usr/local/bin/sshmanager"
+
+      - name: Smoke tests
+        run: |
+          ./build/sshmanager --version | grep -F 'sshmanager 2.5.0'
+          ./build/sshmanager --help >/dev/null
+          ./build/sshmanager dashboard >/dev/null
+          ./build/sshmanager users >/dev/null
+          ./build/sshmanager services >/dev/null
+          ./build/sshmanager dnstt status | grep -F 'installed='
+          ./build/sshmanager openvpn status | grep -F 'packages='
+          ./build/sshmanager tls status | grep -F 'packages='
+          ./build/sshmanager badvpn status | grep -F 'source_commit=d0f9183af394648e482789765e8b9d96dfa76501'
+          sudo ./build/sshmanager backup list >/dev/null
+
+      - name: Integracao OpenVPN em ambiente efemero
+        run: |
+          set +e
+          OPENVPN_INIT_OUTPUT="$(sudo ./build/sshmanager openvpn init 127.0.0.1 1194 udp 10.88.0.0 2>&1)"
+          OPENVPN_INIT_RC=$?
+          set -e
+          printf '%s\n' "$OPENVPN_INIT_OUTPUT"
+          test "$OPENVPN_INIT_RC" -eq 0
+          grep -F 'OpenVPN configurado' <<<"$OPENVPN_INIT_OUTPUT"
+          sudo test -s /etc/sshmanager/openvpn/pki/crl.pem
+          sudo openssl crl -in /etc/sshmanager/openvpn/pki/crl.pem -noout -nextupdate
+          sudo test -s /etc/openvpn/server/crl.pem
+          sudo test -s /etc/sshmanager/openvpn/tls-crypt.key
+          sudo grep -F 'BEGIN OpenVPN Static key V1' /etc/sshmanager/openvpn/tls-crypt.key
+          sudo openssl verify -CAfile /etc/sshmanager/openvpn/pki/ca.crt /etc/sshmanager/openvpn/pki/issued/server.crt
+          sudo openssl pkey -in /etc/sshmanager/openvpn/pki/private/server.key -noout -check
+          sudo modprobe tun || true
+          if [ ! -c /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod /dev/net/tun c 10 200
+            sudo chmod 600 /dev/net/tun
+          fi
+          if ! sudo systemctl start openvpn-server@server.service; then
+            sudo systemctl status openvpn-server@server.service --no-pager || true
+            sudo journalctl -u openvpn-server@server.service -n 100 --no-pager || true
+            exit 1
+          fi
+          sudo systemctl is-active --quiet openvpn-server@server.service
+          sudo systemctl stop openvpn-server@server.service
+          sudo ./build/sshmanager openvpn add-client ci_client | grep -F 'Cliente criado'
+          sudo test -s /etc/sshmanager/openvpn/clients/ci_client.ovpn
+          OPENVPN_CLIENT_DIR_MODE="$(sudo stat -c '%a' /etc/sshmanager/openvpn/clients)"
+          test "$OPENVPN_CLIENT_DIR_MODE" = "700"
+          sudo grep -F 'tls-crypt' /etc/openvpn/server/server.conf
+          sudo grep -F '<tls-crypt>' /etc/sshmanager/openvpn/clients/ci_client.ovpn
+          OPENVPN_CLIENT_MODE="$(sudo stat -c '%a' /etc/sshmanager/openvpn/clients/ci_client.ovpn)"
+          echo "OpenVPN client dir mode=$OPENVPN_CLIENT_DIR_MODE profile mode=$OPENVPN_CLIENT_MODE"
+          test "$OPENVPN_CLIENT_MODE" = "600"
+          sudo ./build/sshmanager openvpn revoke-client ci_client | grep -F 'Cliente revogado'
+          sudo openssl crl -in /etc/sshmanager/openvpn/pki/crl.pem -noout -nextupdate
+          sudo test ! -e /etc/sshmanager/openvpn/clients/ci_client.ovpn
+
+      - name: Integracao SSL TLS stunnel em ambiente efemero
+        run: |
+          sudo ./build/sshmanager tls self-signed ci.example.test 30 | grep -F 'Certificado autoassinado criado'
+          sudo ./build/sshmanager tls configure 24443 22 | grep -F 'stunnel configurado'
+          sudo test -s /etc/sshmanager/stunnel/server.crt
+          sudo test -s /etc/sshmanager/stunnel/server.key
+          STUNNEL_DIR_MODE="$(sudo stat -c '%a' /etc/sshmanager/stunnel)"
+          test "$STUNNEL_DIR_MODE" = "750"
+          STUNNEL_GROUP="$(sudo stat -c '%G' /etc/sshmanager/stunnel/server.key)"
+          test "$STUNNEL_GROUP" = "sshmanager-stunnel"
+          STUNNEL_KEY_MODE="$(sudo stat -c '%a' /etc/sshmanager/stunnel/server.key)"
+          echo "stunnel dir mode=$STUNNEL_DIR_MODE key mode=$STUNNEL_KEY_MODE"
+          test "$STUNNEL_KEY_MODE" = "640"
+          sudo grep -F 'accept = 0.0.0.0:24443' /etc/sshmanager/stunnel/stunnel.conf
+          sudo grep -F 'connect = 127.0.0.1:22' /etc/sshmanager/stunnel/stunnel.conf
+          sudo grep -F 'sslVersionMin = TLSv1.2' /etc/sshmanager/stunnel/stunnel.conf
+          sudo grep -F 'User=sshmanager-stunnel' /etc/systemd/system/sshmanager-stunnel.service
+          sudo openssl x509 -in /etc/sshmanager/stunnel/server.crt -noout -checkend 0
+          sudo openssl x509 -in /etc/sshmanager/stunnel/server.crt -noout -ext subjectAltName | grep -F 'DNS:ci.example.test'
+          if ! sudo systemctl start sshmanager-stunnel.service; then
+            sudo systemctl status sshmanager-stunnel.service --no-pager || true
+            sudo journalctl -u sshmanager-stunnel.service -n 100 --no-pager || true
+            exit 1
+          fi
+          sudo systemctl is-active --quiet sshmanager-stunnel.service
+          sudo systemctl stop sshmanager-stunnel.service
+
+      - name: Integracao BadVPN UDPGW
+        run: |
+          sudo bash ./extras/install-badvpn.sh | grep -F 'BadVPN UDPGW instalado/atualizado'
+          sudo ./build/sshmanager badvpn configure 17300 32 64 warning | grep -F 'BadVPN configurado'
+          sudo grep -F '127.0.0.1:17300' /etc/systemd/system/sshmanager-badvpn.service
+          sudo grep -F 'DynamicUser=yes' /etc/systemd/system/sshmanager-badvpn.service
+          if ! sudo systemctl start sshmanager-badvpn.service; then
+            sudo systemctl status sshmanager-badvpn.service --no-pager || true
+            sudo journalctl -u sshmanager-badvpn.service -n 100 --no-pager || true
+            exit 1
+          fi
+          sudo systemctl is-active --quiet sshmanager-badvpn.service
+          sudo ss -ltn | grep -F '127.0.0.1:17300'
+          sudo systemctl stop sshmanager-badvpn.service
+
+      - name: Integracao backup e restauracao
+        run: |
+          sudo ./build/sshmanager backup create ci | tee /tmp/sshmanager-backup.out
+          BACKUP_PATH="$(awk -F= '/^archive=/{print $2}' /tmp/sshmanager-backup.out)"
+          test -n "$BACKUP_PATH"
+          sudo test -s "$BACKUP_PATH"
+          sudo test -s "$BACKUP_PATH.sha256"
+          test "$(sudo stat -c '%a' "$BACKUP_PATH")" = "600"
+          test "$(sudo stat -c '%a' "$BACKUP_PATH.sha256")" = "600"
+          sudo ./build/sshmanager backup verify "$BACKUP_PATH" | grep -F 'Backup integro'
+          sudo tar -tzf "$BACKUP_PATH" | grep -F 'metadata/users.tsv'
+          ! sudo tar -tzf "$BACKUP_PATH" | grep -F 'etc/shadow'
+          sudo cp /etc/sshmanager/badvpn/manager.conf /tmp/badvpn-manager.before
+          SYSTEMD_DIR_MODE_BEFORE="$(sudo stat -c '%a' /etc/systemd/system)"
+          OPENVPN_DIR_MODE_BEFORE="$(sudo stat -c '%a' /etc/openvpn/server)"
+          SSH_DROPIN_DIR_MODE_BEFORE="$(sudo stat -c '%a' /etc/ssh/sshd_config.d)"
+          sudo mkdir -p /run/sshd
+          echo '# mutated-by-ci' | sudo tee -a /etc/sshmanager/badvpn/manager.conf >/dev/null
+          sudo ./build/sshmanager backup restore "$BACKUP_PATH" | grep -F 'Restauracao concluida'
+          sudo cmp -s /tmp/badvpn-manager.before /etc/sshmanager/badvpn/manager.conf
+          test "$(sudo stat -c '%G' /etc/sshmanager/stunnel/server.key)" = "sshmanager-stunnel"
+          test "$(sudo stat -c '%a' /etc/sshmanager/stunnel/server.key)" = "640"
+          test "$(sudo stat -c '%a' /etc/systemd/system)" = "$SYSTEMD_DIR_MODE_BEFORE"
+          test "$(sudo stat -c '%a' /etc/openvpn/server)" = "$OPENVPN_DIR_MODE_BEFORE"
+          test "$(sudo stat -c '%a' /etc/ssh/sshd_config.d)" = "$SSH_DROPIN_DIR_MODE_BEFORE"
+
+      - name: Auditoria basica
+        run: |
+          ! grep -R -nE 'iptables[[:space:]]+-F|crontab[[:space:]]+-r|chmod[[:space:]]+777|history[[:space:]]+-c' -- include src extras install.sh
+          ! grep -R -nE 'system\(|popen\(|bash[[:space:]]+-c|sh[[:space:]]+-c' -- include src
+          ! grep -R -nE 'comp-lzo|client-cert-not-required|duplicate-cn' -- include src
+          grep -F 'revoke-issued' src/openvpn_manager.cpp
+          grep -F 'std::string("--days=") + kCRLDays' src/openvpn_manager.cpp
+          ! grep -R -n -- '--test-crypto' include src
+          grep -F 'validateRuntimeAssets' src/openvpn_manager.cpp
+          grep -F 'validatePasswordInput' src/user_manager.cpp
+          grep -F 'SIGPIPE' src/process.cpp
+          grep -F 'isSafeArchiveEntry' src/backup_manager.cpp
+          grep -F 'users_inventory=informational-only' src/backup_manager.cpp
+          test ! -e UPDATE_V2_4_4.md
